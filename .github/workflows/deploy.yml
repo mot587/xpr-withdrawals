@@ -15,7 +15,7 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
@@ -24,7 +24,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python3 build_snapshot.py --out site
+      # Payouts read by the last good run, so this run only pages Blockscout for new ones.
+      # Cache keys are immutable: restore the newest "payouts-" entry, save under a fresh key.
+      - uses: actions/cache/restore@v4
+        with:
+          path: payout-cache
+          key: payouts-${{ github.run_id }}
+          restore-keys: payouts-
+      - run: python3 build_snapshot.py --out site --cache payout-cache/payouts.json
+      - uses: actions/cache/save@v4
+        with:
+          path: payout-cache
+          key: payouts-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
