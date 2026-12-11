@@ -33,6 +33,8 @@ BLOCKSCOUT = "https://eth.blockscout.com/api/v2"
 WRAP = "proton.wrap"
 SHOW_DAYS = 30
 MATCH_BUFFER_DAYS = 3
+# With --cache, payouts this far before the newest cached one are read again, for any Blockscout indexed late.
+CACHE_OVERLAP = timedelta(hours=6)
 
 # memo coin -> real payout token on Ethereum. Matching is by contract address, never by symbol:
 # the bridge wallet receives look-alike scam tokens named "USDC", "ETH" and so on.
@@ -57,16 +59,17 @@ EXCLUDED = {
 }
 
 
-def get_json(url, tries=6):
+def get_json(url, tries=8):
     for i in range(tries):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "xpr-withdrawals-snapshot/1"})
             with urllib.request.urlopen(req, timeout=30) as r:
                 return json.load(r)
-        except Exception:
+        except Exception as e:
             if i == tries - 1:
-                raise
-            time.sleep(i + 1)
+                raise RuntimeError(f"{url}: {e!r}") from e
+            # Blockscout 500s come in bursts of a minute or so: back off 1, 2, 4 ... 30 s (~90 s over 8 tries).
+            time.sleep(min(2 ** i, 30))
 
 
 def hyperion_json(path):
@@ -124,9 +127,15 @@ def fetch_requests(since):
     return out
 
 
-def fetch_payouts(since):
-    """All outgoing transfers of the bridge wallet back to `since`."""
-    pay = []
+def fetch_payouts(since, cached=()):
+    """All outgoing transfers of the bridge wallet back to `since`. Payouts cached by the previous run are
+    reused, so Blockscout is only paged back to CACHE_OVERLAP before the newest of them. Without the cache
+    every run walks the whole window (6k+ payouts, ~125 deep pages: 8+ minutes, and Blockscout 500s there)."""
+    pay = {p["key"]: p for p in cached if p.get("key") and p["ts"] >= since}
+    stop = since
+    if pay:
+        newest = datetime.strptime(max(p["ts"] for p in pay.values()), "%Y-%m-%dT%H:%M:%S")
+        stop = max(since, iso_no_z(newest - CACHE_OVERLAP))
 
     def walk(path, on_item):
         params = ""
@@ -135,13 +144,17 @@ def fetch_payouts(since):
             for it in d["items"]:
                 on_item(it)
             last = d["items"][-1] if d["items"] else None
-            if not d.get("next_page_params") or not last or last["timestamp"][:19] < since:
+            if not d.get("next_page_params") or not last or last["timestamp"][:19] < stop:
                 break
             params = "&" + urllib.parse.urlencode(d["next_page_params"])
             time.sleep(0.35)
 
+    def add(p):
+        pay[p["key"]] = p  # a payout re-read in the overlap replaces its cached copy
+
     def erc20(t):
-        pay.append({
+        add({
+            "key": f'{t["transaction_hash"]}:{t.get("log_index")}:{t["to"]["hash"].lower()}:{t["total"]["value"]}',
             "ts": t["timestamp"][:19], "hash": t["transaction_hash"], "tok": t["token"]["address_hash"].lower(),
             "to": t["to"]["hash"].lower(), "amt": int(t["total"]["value"]) / 10 ** int(t["total"]["decimals"]),
             "name": t["to"].get("name") or "",  # Blockscout's contract name, e.g. "CircleDeposit1"
@@ -149,14 +162,14 @@ def fetch_payouts(since):
 
     def native(t):
         if t["status"] == "ok" and int(t["value"]) > 0:
-            pay.append({
-                "ts": t["timestamp"][:19], "hash": t["hash"], "tok": "eth",
+            add({
+                "key": t["hash"], "ts": t["timestamp"][:19], "hash": t["hash"], "tok": "eth",
                 "to": t["to"]["hash"].lower(), "amt": int(t["value"]) / 1e18,
             })
 
     walk("/token-transfers?type=ERC-20&filter=from", erc20)
     walk("/transactions?filter=from", native)
-    return pay
+    return [p for p in pay.values() if p["ts"] >= since]  # the last page reaches past the window
 
 
 def fetch_wallet():
@@ -202,13 +215,15 @@ def match(reqs, pay):
             r["others"] = [p for p in by_key.get((t["addr"], r["to"]), ()) if not p["used"] and p["ts"] >= r["ts"]]
 
 
-def snapshot():
+def snapshot(cached=()):
+    """The page data, and every payout read (for the next run's --cache)."""
     now = datetime.now(timezone.utc)
     since = iso_no_z(now - timedelta(days=SHOW_DAYS))
     read_since = iso_no_z(now - timedelta(days=SHOW_DAYS + MATCH_BUFFER_DAYS))
     # Hyperion and Blockscout are independent hosts, so read them side by side.
     with ThreadPoolExecutor(3) as ex:
-        f_req, f_pay, f_wal = ex.submit(fetch_requests, read_since), ex.submit(fetch_payouts, read_since), ex.submit(fetch_wallet)
+        f_req, f_pay, f_wal = (ex.submit(fetch_requests, read_since), ex.submit(fetch_payouts, read_since, cached),
+                               ex.submit(fetch_wallet))
         allr, pay, wallet = f_req.result(), f_pay.result(), f_wal.result()
     match(allr, pay)
     reqs = [r for r in allr if r["ts"] >= since]
@@ -246,7 +261,7 @@ def snapshot():
         # excluded: [ts, from, coin, qty, fee, to, xpr_trx, label] (EXCLUDED: not owed, e.g. a hacker's request)
         "excluded": excluded,
         "usdc_unmatched": unmatched,  # [[ts, to, amt, eth_hash, blockscout_name], ...], newest first
-    }
+    }, pay
 
 
 def write_atomic(path, text):
@@ -260,21 +275,34 @@ def write_atomic(path, text):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True, help="directory served by the web host")
+    ap.add_argument("--cache", help="JSON file that keeps payouts between runs, so only new ones are read")
     args = ap.parse_args()
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(here, "template.html"), encoding="utf-8") as f:
         template = f.read()
     if "/*SNAPSHOT*/null" not in template:
         raise RuntimeError("template.html has no /*SNAPSHOT*/null placeholder")
+    cached = []
+    if args.cache and os.path.exists(args.cache):
+        try:
+            with open(args.cache, encoding="utf-8") as f:
+                cached = json.load(f)["payouts"]
+        except Exception as e:  # a bad cache only costs one full read
+            print("ignoring unreadable cache:", repr(e), file=sys.stderr)
     t0 = time.time()
-    snap = snapshot()
+    snap, pay = snapshot(cached)
     data = json.dumps(snap, separators=(",", ":"))
     os.makedirs(args.out, exist_ok=True)
     # data.json first: a page that loads between the two writes then sees the newer snapshot.
     write_atomic(os.path.join(args.out, "data.json"), data)
     write_atomic(os.path.join(args.out, "index.html"), template.replace("/*SNAPSHOT*/null", data.replace("</", "<\\/")))
+    if args.cache:
+        path = os.path.abspath(args.cache)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        keep = [{k: v for k, v in p.items() if k != "used"} for p in pay]
+        write_atomic(path, json.dumps({"payouts": keep}, separators=(",", ":")))
     print(f"{snap['generated']}Z waiting={len(snap['waiting'])} paid={len(snap['paid'])} excluded={len(snap['excluded'])} usdc_unmatched={len(snap['usdc_unmatched'])} "
-          f"payouts={snap['payouts_read']} took={time.time() - t0:.1f}s -> {args.out}")
+          f"payouts={snap['payouts_read']} cached={len(cached)} took={time.time() - t0:.1f}s -> {args.out}")
 
 
 if __name__ == "__main__":
