@@ -30,11 +30,14 @@ BRIDGE = "0x8329D783F96e48d50f0f1f5a3c7F83b73A5c0218"
 # get_actions a 504 after 5 s) is skipped after two tries and moved to the back.
 HYPERIONS = ["https://proton.eosusa.io", "https://proton.protonuk.io", "https://proton.eu.eosamsterdam.net"]
 BLOCKSCOUT = "https://eth.blockscout.com/api/v2"
+BLOCKSCOUT_RPC = "https://eth.blockscout.com/api"  # Etherscan-style API: big pages, paged by block number
+RPC_PAGE = 2000
 WRAP = "proton.wrap"
 SHOW_DAYS = 30
 MATCH_BUFFER_DAYS = 3
-# With --cache, payouts this far before the newest cached one are read again, for any Blockscout indexed late.
+# With --cache, rows this far before the newest one read last time are read again, for any Blockscout indexed late.
 CACHE_OVERLAP = timedelta(hours=6)
+CACHE_VERSION = 2
 
 # memo coin -> real payout token on Ethereum. Matching is by contract address, never by symbol:
 # the bridge wallet receives look-alike scam tokens named "USDC", "ETH" and so on.
@@ -89,6 +92,10 @@ def iso_no_z(dt):
     return dt.strftime("%Y-%m-%dT%H:%M:%S")
 
 
+def unix_iso(s):
+    return iso_no_z(datetime.fromtimestamp(int(s), timezone.utc))
+
+
 def is_addr(s):
     return len(s) == 42 and s.startswith("0x") and all(c in "0123456789abcdefABCDEF" for c in s[2:])
 
@@ -127,49 +134,104 @@ def fetch_requests(since):
     return out
 
 
-def fetch_payouts(since, cached=()):
-    """All outgoing transfers of the bridge wallet back to `since`. Payouts cached by the previous run are
-    reused, so Blockscout is only paged back to CACHE_OVERLAP before the newest of them. Without the cache
-    every run walks the whole window (6k+ payouts, ~125 deep pages: 8+ minutes, and Blockscout 500s there)."""
-    pay = {p["key"]: p for p in cached if p.get("key") and p["ts"] >= since}
-    stop = since
-    if pay:
-        newest = datetime.strptime(max(p["ts"] for p in pay.values()), "%Y-%m-%dT%H:%M:%S")
-        stop = max(since, iso_no_z(newest - CACHE_OVERLAP))
+def walk(get_page, row_ts, stop, cursor=None, deadline=None):
+    """Page newest first from `cursor` (None: the newest page) until a page reaches back past `stop`.
+    Returns (rows, cursor): cursor is None once done, else where to resume (out of pages before `deadline`)."""
+    rows = []
+    while True:
+        if deadline and time.time() > deadline:
+            return rows, cursor
+        page, nxt = get_page(cursor)
+        rows += page
+        if not page or nxt is None or row_ts(page[-1]) < stop:
+            return rows, None
+        cursor = nxt
+        time.sleep(0.35)
 
-    def walk(path, on_item):
-        params = ""
-        while True:
-            d = get_json(f"{BLOCKSCOUT}/addresses/{BRIDGE}{path}{params}")
-            for it in d["items"]:
-                on_item(it)
-            last = d["items"][-1] if d["items"] else None
-            if not d.get("next_page_params") or not last or last["timestamp"][:19] < stop:
-                break
-            params = "&" + urllib.parse.urlencode(d["next_page_params"])
-            time.sleep(0.35)
 
-    def add(p):
-        pay[p["key"]] = p  # a payout re-read in the overlap replaces its cached copy
+def erc20_page(cursor):
+    """v2 token transfers out of the bridge wallet: 50 a page, with Blockscout's contract name of the recipient."""
+    d = get_json(f"{BLOCKSCOUT}/addresses/{BRIDGE}/token-transfers?type=ERC-20&filter=from"
+                 + ("&" + urllib.parse.urlencode(cursor) if cursor else ""))
+    return d["items"], d.get("next_page_params")
 
-    def erc20(t):
-        add({
-            "key": f'{t["transaction_hash"]}:{t.get("log_index")}:{t["to"]["hash"].lower()}:{t["total"]["value"]}',
-            "ts": t["timestamp"][:19], "hash": t["transaction_hash"], "tok": t["token"]["address_hash"].lower(),
-            "to": t["to"]["hash"].lower(), "amt": int(t["total"]["value"]) / 10 ** int(t["total"]["decimals"]),
-            "name": t["to"].get("name") or "",  # Blockscout's contract name, e.g. "CircleDeposit1"
-        })
 
-    def native(t):
-        if t["status"] == "ok" and int(t["value"]) > 0:
-            add({
-                "key": t["hash"], "ts": t["timestamp"][:19], "hash": t["hash"], "tok": "eth",
-                "to": t["to"]["hash"].lower(), "amt": int(t["value"]) / 1e18,
-            })
+def eth_page(cursor):
+    """Transactions of the bridge wallet from the Etherscan-style API, RPC_PAGE a page, paged down by block.
+    (v2 /transactions?filter=from lists the ~6k ERC-20 payout calls too and 500s on its deep pages.)
+    The page's oldest block is read again whole on the next page; payouts are keyed by hash, so no duplicates."""
+    d = get_json(f"{BLOCKSCOUT_RPC}?module=account&action=txlist&address={BRIDGE}&sort=desc&page=1&offset={RPC_PAGE}"
+                 + (f"&endblock={cursor}" if cursor is not None else ""))
+    rows = d.get("result")
+    if d.get("status") != "1" or not isinstance(rows, list):
+        if str(d.get("message", "")).startswith("No transactions"):
+            return [], None
+        raise RuntimeError(f"txlist: {d.get('message')!r} {str(rows)[:200]}")
+    if len(rows) < RPC_PAGE:
+        return rows, None
+    low = int(rows[-1]["blockNumber"])
+    if low == int(rows[0]["blockNumber"]):
+        raise RuntimeError(f"more than {RPC_PAGE} bridge transactions in block {low}, cannot page")
+    return rows, low
 
-    walk("/token-transfers?type=ERC-20&filter=from", erc20)
-    walk("/transactions?filter=from", native)
-    return [p for p in pay.values() if p["ts"] >= since]  # the last page reaches past the window
+
+def erc20_payout(t):
+    return {
+        "key": f'{t["transaction_hash"]}:{t.get("log_index")}:{t["to"]["hash"].lower()}:{t["total"]["value"]}',
+        "ts": t["timestamp"][:19], "hash": t["transaction_hash"], "tok": t["token"]["address_hash"].lower(),
+        "to": t["to"]["hash"].lower(), "amt": int(t["total"]["value"]) / 10 ** int(t["total"]["decimals"]),
+        "name": t["to"].get("name") or "",  # Blockscout's contract name, e.g. "CircleDeposit1"
+    }
+
+
+def eth_payout(t):
+    if t["from"].lower() != BRIDGE.lower() or int(t["value"]) <= 0 or t.get("isError") != "0" \
+            or t.get("txreceipt_status") not in ("1", ""):
+        return None
+    return {
+        "key": t["hash"], "ts": unix_iso(t["timeStamp"]), "hash": t["hash"], "tok": "eth",
+        "to": t["to"].lower(), "amt": int(t["value"]) / 1e18, "name": "",
+    }
+
+
+PAYOUT_SOURCES = {  # name -> (page getter, row timestamp, row -> payout or None)
+    "erc20": (erc20_page, lambda t: t["timestamp"][:19], erc20_payout),
+    "eth": (eth_page, lambda t: unix_iso(t["timeStamp"]), eth_payout),
+}
+
+
+def fetch_payouts(name, since, state, progress, deadline):
+    """Outgoing payouts of one kind back to `since`, newest first.
+
+    `state` is this kind's entry from the previous run's cache: {"items": payouts, "head": newest row read,
+    "resume": cursor}. Its items are reused, so Blockscout is only read back to CACHE_OVERLAP before its head; a
+    "resume" cursor means an earlier run ran out of time before reaching `since`, so the walk carries on
+    from there. The new state goes into progress[name] even when the window is not yet covered, so a
+    cache that takes several runs to fill still fills. Returns the payouts, or None while incomplete."""
+    get_page, row_ts, to_payout = PAYOUT_SOURCES[name]
+    pay = {p["key"]: p for p in (state or {}).get("items", ()) if p["ts"] >= since}
+    head = (state or {}).get("head")  # set even when the window holds no payouts of this kind
+    resume = (state or {}).get("resume") if head else None
+
+    def take(rows):
+        nonlocal head
+        for t in rows:
+            head = max(head or "", row_ts(t))
+            p = to_payout(t)
+            if p and p["ts"] >= since:
+                pay[p["key"]] = p  # a payout read again in the overlap replaces its cached copy
+
+    if head:
+        newest = datetime.strptime(head, "%Y-%m-%dT%H:%M:%S")
+        take(walk(get_page, row_ts, max(since, iso_no_z(newest - CACHE_OVERLAP)))[0])  # short: never cut off
+        if resume is not None:
+            rows, resume = walk(get_page, row_ts, since, resume, deadline)
+            take(rows)
+    else:
+        rows, resume = walk(get_page, row_ts, since, None, deadline)
+        take(rows)
+    progress[name] = {"items": list(pay.values()), "head": head, "resume": resume}
+    return None if resume is not None else list(pay.values())
 
 
 def fetch_wallet():
@@ -215,16 +277,24 @@ def match(reqs, pay):
             r["others"] = [p for p in by_key.get((t["addr"], r["to"]), ()) if not p["used"] and p["ts"] >= r["ts"]]
 
 
-def snapshot(cached=()):
-    """The page data, and every payout read (for the next run's --cache)."""
+def snapshot(cache, progress, deadline=None):
+    """The page data. Payout cache state for the next run's --cache goes into `progress` as it is read."""
     now = datetime.now(timezone.utc)
     since = iso_no_z(now - timedelta(days=SHOW_DAYS))
     read_since = iso_no_z(now - timedelta(days=SHOW_DAYS + MATCH_BUFFER_DAYS))
-    # Hyperion and Blockscout are independent hosts, so read them side by side.
-    with ThreadPoolExecutor(3) as ex:
-        f_req, f_pay, f_wal = (ex.submit(fetch_requests, read_since), ex.submit(fetch_payouts, read_since, cached),
-                               ex.submit(fetch_wallet))
-        allr, pay, wallet = f_req.result(), f_pay.result(), f_wal.result()
+    # Hyperion and Blockscout are independent hosts, and the two payout walks are independent of each
+    # other, so read all of them side by side.
+    with ThreadPoolExecutor(4) as ex:
+        f_req, f_wal = ex.submit(fetch_requests, read_since), ex.submit(fetch_wallet)
+        f_pay = {n: ex.submit(fetch_payouts, n, read_since, cache.get(n), progress, deadline) for n in PAYOUT_SOURCES}
+        parts = {n: f.result() for n, f in f_pay.items()}
+        allr, wallet = f_req.result(), f_wal.result()
+    short = [n for n, p in parts.items() if p is None]
+    if short:
+        oldest = {n: min((p["ts"] for p in progress[n]["items"]), default="-") for n in short}
+        raise RuntimeError(f"payout cache still filling (time budget used up), read back to {oldest}; "
+                           f"the next run carries on from there")
+    pay = [p for part in parts.values() for p in part]
     match(allr, pay)
     reqs = [r for r in allr if r["ts"] >= since]
 
@@ -261,7 +331,7 @@ def snapshot(cached=()):
         # excluded: [ts, from, coin, qty, fee, to, xpr_trx, label] (EXCLUDED: not owed, e.g. a hacker's request)
         "excluded": excluded,
         "usdc_unmatched": unmatched,  # [[ts, to, amt, eth_hash, blockscout_name], ...], newest first
-    }, pay
+    }
 
 
 def write_atomic(path, text):
@@ -276,33 +346,49 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True, help="directory served by the web host")
     ap.add_argument("--cache", help="JSON file that keeps payouts between runs, so only new ones are read")
+    ap.add_argument("--budget", type=float, default=25,
+                    help="minutes to spend filling an empty or partial cache before saving progress and failing")
     args = ap.parse_args()
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(here, "template.html"), encoding="utf-8") as f:
         template = f.read()
     if "/*SNAPSHOT*/null" not in template:
         raise RuntimeError("template.html has no /*SNAPSHOT*/null placeholder")
-    cached = []
+    cache = {}
     if args.cache and os.path.exists(args.cache):
         try:
             with open(args.cache, encoding="utf-8") as f:
-                cached = json.load(f)["payouts"]
+                cache = json.load(f)
+            if cache.get("v") != CACHE_VERSION:
+                cache = {}
         except Exception as e:  # a bad cache only costs one full read
             print("ignoring unreadable cache:", repr(e), file=sys.stderr)
     t0 = time.time()
-    snap, pay = snapshot(cached)
+    progress = {}
+    try:
+        snap = snapshot(cache, progress, t0 + args.budget * 60)
+    finally:
+        # Saved even when the run fails, so the payouts read so far are not read again next time.
+        if args.cache and progress:
+            saved = {"v": CACHE_VERSION}
+            for n in PAYOUT_SOURCES:
+                st = progress.get(n) or cache.get(n)  # a walk that failed keeps its previous state
+                if st:
+                    saved[n] = {"items": [{k: v for k, v in p.items() if k != "used"} for p in st["items"]],
+                                "head": st.get("head"), "resume": st.get("resume")}
+            path = os.path.abspath(args.cache)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            write_atomic(path, json.dumps(saved, separators=(",", ":")))
+            print("payout cache:", {n: len(saved[n]["items"]) for n in PAYOUT_SOURCES if n in saved},
+                  "partial:", [n for n in PAYOUT_SOURCES if n in saved and saved[n]["resume"] is not None])
     data = json.dumps(snap, separators=(",", ":"))
     os.makedirs(args.out, exist_ok=True)
     # data.json first: a page that loads between the two writes then sees the newer snapshot.
     write_atomic(os.path.join(args.out, "data.json"), data)
     write_atomic(os.path.join(args.out, "index.html"), template.replace("/*SNAPSHOT*/null", data.replace("</", "<\\/")))
-    if args.cache:
-        path = os.path.abspath(args.cache)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        keep = [{k: v for k, v in p.items() if k != "used"} for p in pay]
-        write_atomic(path, json.dumps({"payouts": keep}, separators=(",", ":")))
     print(f"{snap['generated']}Z waiting={len(snap['waiting'])} paid={len(snap['paid'])} excluded={len(snap['excluded'])} usdc_unmatched={len(snap['usdc_unmatched'])} "
-          f"payouts={snap['payouts_read']} cached={len(cached)} took={time.time() - t0:.1f}s -> {args.out}")
+          f"payouts={snap['payouts_read']} cached={sum(len(cache.get(n, {}).get('items', ())) for n in PAYOUT_SOURCES)} "
+          f"took={time.time() - t0:.1f}s -> {args.out}")
 
 
 if __name__ == "__main__":
