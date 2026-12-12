@@ -31,8 +31,10 @@ jobs:
           path: payout-cache
           key: payouts-${{ github.run_id }}
           restore-keys: payouts-
-      - run: python3 build_snapshot.py --out site --cache payout-cache/payouts.json
+      - run: python3 build_snapshot.py --out site --cache payout-cache/payouts.json --budget 25
+      # Also after a failed build: the script saves the payouts it read, so the next run carries on from there.
       - uses: actions/cache/save@v4
+        if: always() && hashFiles('payout-cache/payouts.json') != ''
         with:
           path: payout-cache
           key: payouts-${{ github.run_id }}-${{ github.run_attempt }}
