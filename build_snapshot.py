@@ -20,6 +20,8 @@ import os
 import sys
 import tempfile
 import time
+import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -29,26 +31,31 @@ BRIDGE = "0x8329D783F96e48d50f0f1f5a3c7F83b73A5c0218"
 # Tried in order; a host whose history index is down (eosusa 2026-10-30: nodeos healthy, every
 # get_actions a 504 after 5 s) is skipped after two tries and moved to the back.
 HYPERIONS = ["https://proton.eosusa.io", "https://proton.protonuk.io", "https://proton.eu.eosamsterdam.net"]
-BLOCKSCOUT = "https://eth.blockscout.com/api/v2"
-BLOCKSCOUT_RPC = "https://eth.blockscout.com/api"  # Etherscan-style API: big pages, paged by block number
+# Ethereum data comes from Routescan's Etherscan-style API, which needs no key: 2 calls/s and 10,000 calls a day
+# per IP. (eth.blockscout.com started answering scripted requests from GitHub runners with a 403 bot wall in
+# Dec 2026, and its keyed API needs a sign-up.) An optional ROUTESCAN_API_KEY (free, from routescan.io) raises
+# the caps to 5 calls/s and 100,000 a day.
+ROUTESCAN = "https://api.routescan.io/v2/network/mainnet/evm/1/etherscan/api"
+ROUTESCAN_API_KEY = os.environ.get("ROUTESCAN_API_KEY", "").strip()
+ROUTESCAN_GAP = 0.25 if ROUTESCAN_API_KEY else 0.6  # seconds between calls, shared by every thread
 RPC_PAGE = 2000
 WRAP = "proton.wrap"
 SHOW_DAYS = 30
 MATCH_BUFFER_DAYS = 3
 # With --cache, rows this far before the newest one read last time are read again, for any Blockscout indexed late.
 CACHE_OVERLAP = timedelta(hours=6)
-CACHE_VERSION = 2
+CACHE_VERSION = 3  # 3: payouts keyed from Routescan rows (Blockscout had log indexes)
 
 # memo coin -> real payout token on Ethereum. Matching is by contract address, never by symbol:
 # the bridge wallet receives look-alike scam tokens named "USDC", "ETH" and so on.
 # tol: how far a payout may be from quantity - fee and still pay the request (USDC: within 0.05).
 TOKENS = {
-    "USDC":  {"addr": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "tol": 0.05},
-    "USDT":  {"addr": "0xdac17f958d2ee523a2206206994597c13d831ec7", "tol": 1e-6},
-    "PYUSD": {"addr": "0x6c3ea9036406852006290770bedfcaba0e23a0e8", "tol": 1e-6},
-    "PAXG":  {"addr": "0x45804880de22913dafe09f4980848ece6ecbaf78", "tol": 1e-6},
-    "PAX":   {"addr": "0x8e870d67f660d95d5be530380d0ec0bd388289e1", "tol": 1e-6},
-    "METAL": {"addr": "0x294559fa758c88d639fd085751e463fee7806eab", "tol": 1e-6},
+    "USDC":  {"addr": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", "tol": 0.05, "dec": 6},
+    "USDT":  {"addr": "0xdac17f958d2ee523a2206206994597c13d831ec7", "tol": 1e-6, "dec": 6},
+    "PYUSD": {"addr": "0x6c3ea9036406852006290770bedfcaba0e23a0e8", "tol": 1e-6, "dec": 6},
+    "PAXG":  {"addr": "0x45804880de22913dafe09f4980848ece6ecbaf78", "tol": 1e-6, "dec": 18},
+    "PAX":   {"addr": "0x8e870d67f660d95d5be530380d0ec0bd388289e1", "tol": 1e-6, "dec": 18},
+    "METAL": {"addr": "0x294559fa758c88d639fd085751e463fee7806eab", "tol": 1e-6, "dec": 18},
     "ETH":   {"addr": "eth", "tol": 2e-8},
 }
 ADDR_TO_COIN = {t["addr"]: c for c, t in TOKENS.items()}
@@ -62,16 +69,41 @@ EXCLUDED = {
 }
 
 
+_routescan_lock = threading.Lock()
+_routescan_last = [0.0]
+
+
+def _routescan_wait():
+    """Space Routescan calls ROUTESCAN_GAP apart across all threads, to stay under its per-second cap."""
+    with _routescan_lock:
+        delay = _routescan_last[0] + ROUTESCAN_GAP - time.time()
+        if delay > 0:
+            time.sleep(delay)
+        _routescan_last[0] = time.time()
+
+
 def get_json(url, tries=8):
+    routescan = url.startswith(ROUTESCAN)
     for i in range(tries):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "xpr-withdrawals-snapshot/1"})
+            headers = {"User-Agent": "xpr-withdrawals-snapshot/1", "Accept": "application/json"}
+            if routescan:
+                _routescan_wait()
+                if ROUTESCAN_API_KEY:
+                    headers["apikey"] = ROUTESCAN_API_KEY  # a header, so the key never lands in a log line
+            req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=30) as r:
-                return json.load(r)
+                d = json.load(r)
+            # Etherscan-style APIs report rate limiting as HTTP 200 {"status":"0","result":"Max rate limit reached"}.
+            if routescan and isinstance(d, dict) and d.get("status") == "0" and "rate limit" in str(d.get("result", "")).lower():
+                raise RuntimeError(f"rate limited: {d.get('result')!r}")
+            return d
         except Exception as e:
-            if i == tries - 1:
+            # Refused outright (bot wall, bad key): retrying for 90 s cannot fix that.
+            refused = isinstance(e, urllib.error.HTTPError) and e.code in (401, 403)
+            if refused or i == tries - 1:
                 raise RuntimeError(f"{url}: {e!r}") from e
-            # Blockscout 500s come in bursts of a minute or so: back off 1, 2, 4 ... 30 s (~90 s over 8 tries).
+            # 5xx and 429s come in bursts of a minute or so: back off 1, 2, 4 ... 30 s (~90 s over 8 tries).
             time.sleep(min(2 ** i, 30))
 
 
@@ -149,38 +181,46 @@ def walk(get_page, row_ts, stop, cursor=None, deadline=None):
         time.sleep(0.35)
 
 
-def erc20_page(cursor):
-    """v2 token transfers out of the bridge wallet: 50 a page, with Blockscout's contract name of the recipient."""
-    d = get_json(f"{BLOCKSCOUT}/addresses/{BRIDGE}/token-transfers?type=ERC-20&filter=from"
-                 + ("&" + urllib.parse.urlencode(cursor) if cursor else ""))
-    return d["items"], d.get("next_page_params")
-
-
-def eth_page(cursor):
-    """Transactions of the bridge wallet from the Etherscan-style API, RPC_PAGE a page, paged down by block.
-    (v2 /transactions?filter=from lists the ~6k ERC-20 payout calls too and 500s on its deep pages.)
-    The page's oldest block is read again whole on the next page; payouts are keyed by hash, so no duplicates."""
-    d = get_json(f"{BLOCKSCOUT_RPC}?module=account&action=txlist&address={BRIDGE}&sort=desc&page=1&offset={RPC_PAGE}"
+def scan_page(action, cursor):
+    """One page of the bridge wallet's `action` list (txlist, tokentx) from Routescan, RPC_PAGE rows newest first,
+    paged down by block. The page's oldest block is read again whole on the next page; payouts are keyed, so
+    that makes no duplicates."""
+    d = get_json(f"{ROUTESCAN}?module=account&action={action}&address={BRIDGE}&sort=desc&page=1&offset={RPC_PAGE}"
                  + (f"&endblock={cursor}" if cursor is not None else ""))
     rows = d.get("result")
     if d.get("status") != "1" or not isinstance(rows, list):
-        if str(d.get("message", "")).startswith("No transactions"):
+        if str(d.get("message", "")).startswith("No transactions") or str(d.get("message", "")).startswith("No token"):
             return [], None
-        raise RuntimeError(f"txlist: {d.get('message')!r} {str(rows)[:200]}")
+        raise RuntimeError(f"{action}: {d.get('message')!r} {str(rows)[:200]}")
     if len(rows) < RPC_PAGE:
         return rows, None
     low = int(rows[-1]["blockNumber"])
     if low == int(rows[0]["blockNumber"]):
-        raise RuntimeError(f"more than {RPC_PAGE} bridge transactions in block {low}, cannot page")
+        raise RuntimeError(f"more than {RPC_PAGE} bridge {action} rows in block {low}, cannot page")
     return rows, low
 
 
+def erc20_page(cursor):
+    """ERC-20 transfers in and out of the bridge wallet (incoming ones, scam tokens included, are dropped later)."""
+    return scan_page("tokentx", cursor)
+
+
+def eth_page(cursor):
+    """Transactions of the bridge wallet; the ERC-20 payout calls among them carry no ETH and are dropped later."""
+    return scan_page("txlist", cursor)
+
+
 def erc20_payout(t):
+    if t["from"].lower() != BRIDGE.lower():
+        return None
+    tok, to = t["contractAddress"].lower(), t["to"].lower()
     return {
-        "key": f'{t["transaction_hash"]}:{t.get("log_index")}:{t["to"]["hash"].lower()}:{t["total"]["value"]}',
-        "ts": t["timestamp"][:19], "hash": t["transaction_hash"], "tok": t["token"]["address_hash"].lower(),
-        "to": t["to"]["hash"].lower(), "amt": int(t["total"]["value"]) / 10 ** int(t["total"]["decimals"]),
-        "name": t["to"].get("name") or "",  # Blockscout's contract name, e.g. "CircleDeposit1"
+        # tokentx has no log index; each payout is its own transaction with one transfer, and token,
+        # recipient and value are in the key too, so two transfers in one transaction still stay apart.
+        "key": f'{t["hash"]}:{tok}:{to}:{t["value"]}',
+        "ts": unix_iso(t["timeStamp"]), "hash": t["hash"], "tok": tok,
+        "to": to, "amt": int(t["value"]) / 10 ** int(t["tokenDecimal"]),
+        "name": "",  # Routescan gives no contract names (Blockscout's were e.g. "CircleDeposit1")
     }
 
 
@@ -195,7 +235,7 @@ def eth_payout(t):
 
 
 PAYOUT_SOURCES = {  # name -> (page getter, row timestamp, row -> payout or None)
-    "erc20": (erc20_page, lambda t: t["timestamp"][:19], erc20_payout),
+    "erc20": (erc20_page, lambda t: unix_iso(t["timeStamp"]), erc20_payout),
     "eth": (eth_page, lambda t: unix_iso(t["timeStamp"]), eth_payout),
 }
 
@@ -235,13 +275,15 @@ def fetch_payouts(name, since, state, progress, deadline):
 
 
 def fetch_wallet():
-    info = get_json(f"{BLOCKSCOUT}/addresses/{BRIDGE}")
-    bal = get_json(f"{BLOCKSCOUT}/addresses/{BRIDGE}/token-balances")
-    w = {"ETH": int(info.get("coin_balance") or "0") / 1e18}
-    for b in bal:
-        coin = ADDR_TO_COIN.get(b["token"]["address_hash"].lower())
-        if coin:
-            w[coin] = int(b["value"]) / 10 ** int(b["token"]["decimals"])
+    def raw(params):
+        d = get_json(f"{ROUTESCAN}?module=account&address={BRIDGE}&tag=latest&{params}")
+        if d.get("status") != "1":
+            raise RuntimeError(f"wallet {params}: {d.get('message')!r} {str(d.get('result'))[:200]}")
+        return int(d["result"])
+    w = {"ETH": raw("action=balance") / 1e18}
+    for coin, t in TOKENS.items():
+        if t["addr"] != "eth":
+            w[coin] = raw(f"action=tokenbalance&contractaddress={t['addr']}") / 10 ** t["dec"]
     return w
 
 
